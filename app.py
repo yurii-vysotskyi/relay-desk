@@ -1,5 +1,10 @@
 import os
+import re
+import secrets
+import time
 import click
+import hashlib
+import hmac
 from dotenv import load_dotenv
 from flask_wtf.csrf import CSRFProtect
 from flask_limiter import Limiter
@@ -9,7 +14,7 @@ from ai_service import analyze_ticket
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
+from flask import Flask, abort, flash, g, has_request_context, redirect, render_template, request, session, url_for
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
@@ -19,6 +24,7 @@ STATUSES = ['Open', 'In Progress', 'Resolved']
 DE = {'Dashboard':'Übersicht','Tickets':'Tickets','New ticket':'Neues Ticket','Search tickets':'Tickets suchen','All statuses':'Alle Status','All priorities':'Alle Prioritäten','All categories':'Alle Kategorien','Search':'Suchen','Reset':'Zurücksetzen','Total tickets':'Alle Tickets','Open':'Offen','In Progress':'In Bearbeitung','Resolved':'Gelöst','Ticket overview':'Ticketübersicht','Manage and track support requests':'Supportanfragen verwalten und nachverfolgen','Title':'Titel','Requester':'Anfragende Person','Category':'Kategorie','Priority':'Priorität','Status':'Status','Created':'Erstellt','Actions':'Aktionen','Edit':'Bearbeiten','Delete':'Löschen','No tickets found':'Keine Tickets gefunden','Try changing your search or filters.':'Suchbegriff oder Filter anpassen.','Description':'Beschreibung','Save ticket':'Ticket speichern','Cancel':'Abbrechen','Edit ticket':'Ticket bearbeiten','Create ticket':'Ticket erstellen','Ticket details':'Ticketdetails','Back to tickets':'Zurück zu Tickets','Troubleshooting guide':'Anleitung zur Fehlerbehebung','Suggested first steps based on category. Verify each step before making changes.':'Erste Schritte anhand der Kategorie. Jeden Schritt vor Änderungen prüfen.','Delete this ticket?':'Dieses Ticket löschen?','Low':'Niedrig','Medium':'Mittel','High':'Hoch','Critical':'Kritisch','Network':'Netzwerk','Access':'Zugriff','Email':'E-Mail','Other':'Sonstiges','Support workspace':'Support-Arbeitsbereich','Service desk':'Service Desk','All systems, one clear view.':'Alle Anfragen im Blick.','Track requests from first report to resolution.':'Anfragen von der Meldung bis zur Lösung verfolgen.','Recent tickets':'Neueste Tickets','View all tickets':'Alle Tickets anzeigen','Needs attention':'Handlungsbedarf','Active work':'In Bearbeitung','Completed':'Abgeschlossen','Overview':'Übersicht','Updated':'Aktualisiert','Required fields are marked with *':'Pflichtfelder sind mit * markiert','Ticket created successfully.':'Ticket wurde erstellt.','Ticket updated successfully.':'Ticket wurde aktualisiert.','Ticket deleted.':'Ticket wurde gelöscht.','Please complete all fields and choose valid options.':'Bitte alle Felder ausfüllen und gültige Optionen wählen.','Results':'Ergebnisse','Clear filters':'Filter löschen'}
 DE.update({'Sign in':'Anmelden','Sign out':'Abmelden','Username':'Benutzername','Password':'Passwort','Invalid username or password.':'Ungültiger Benutzername oder ungültiges Passwort.','Please sign in again.':'Bitte erneut anmelden.','AI Support Assistant':'KI-Supportassistent','Analyze ticket':'Ticket analysieren','Analyzing…':'Analyse läuft…','Review and edit suggestions before applying them.':'Vorschläge vor dem Übernehmen prüfen und bearbeiten.','Fictional data only. The title and description are sent to OpenAI.':'Nur fiktive Daten verwenden. Titel und Beschreibung werden an OpenAI gesendet.','Summary':'Zusammenfassung','Troubleshooting steps':'Schritte zur Fehlerbehebung','Customer response':'Kundenantwort','Apply reviewed suggestions':'Geprüfte Vorschläge übernehmen','Reviewed suggestions saved.':'Geprüfte Vorschläge wurden gespeichert.','Saved assistance':'Gespeicherte Unterstützung','AI is not configured. The local guide remains available.':'KI ist nicht konfiguriert. Die lokale Anleitung bleibt verfügbar.','AI assistance is unavailable. Please try again; the local guide remains available.':'KI-Unterstützung ist nicht verfügbar. Bitte erneut versuchen; die lokale Anleitung bleibt verfügbar.','Too many requests. Please wait and try again.':'Zu viele Anfragen. Bitte warten und erneut versuchen.'})
 DE.update({'Workspace':'Arbeitsbereich','Service overview':'Serviceübersicht','A clear view of your support queue.':'Alle Supportanfragen im Blick.','Ticket distribution':'Ticketverteilung','By status':'Nach Status','By category':'Nach Kategorie','Recent activity':'Letzte Aktivitäten','Latest updated tickets':'Zuletzt aktualisierte Tickets','Last updated':'Zuletzt aktualisiert','All tickets':'Alle Tickets','No activity yet':'Noch keine Aktivitäten','Theme':'Darstellung','Collapse sidebar':'Seitenleiste einklappen','Expand sidebar':'Seitenleiste ausklappen','AI Copilot':'KI-Copilot','Your support sidekick':'Ihre Unterstützung im Support','Review before applying':'Vor dem Übernehmen prüfen','Add step':'Schritt hinzufügen','Remove step':'Schritt entfernen','Mark step complete':'Schritt als erledigt markieren','Edit step':'Schritt bearbeiten','Suggested category':'Empfohlene Kategorie','Suggested priority':'Empfohlene Priorität','Ticket information':'Ticketinformationen','Local guide':'Lokale Anleitung','AI-generated suggestions can be inaccurate. Review before applying.':'KI-Vorschläge können ungenau sein. Vor dem Übernehmen prüfen.','No ticket data yet':'Noch keine Ticketdaten','Toggle navigation':'Navigation umschalten','Analysis in progress':'Analyse läuft','Status distribution':'Statusverteilung','Category distribution':'Kategorieverteilung'})
+DE.update({'Try Demo':'Demo ausprobieren','Demo Mode':'Demo-Modus','Simulated AI · fictional data':'Simulierte KI · fiktive Daten','Explore with fictional tickets and simulated AI. No password required.':'Fiktive Tickets und simulierte KI ausprobieren. Kein Passwort erforderlich.','Demo mode: simulated responses only. No data is sent to OpenAI.':'Demo-Modus: nur simulierte Antworten. Es werden keine Daten an OpenAI gesendet.','Demo workspace expired. Please start a new demo.':'Demo-Arbeitsbereich abgelaufen. Bitte eine neue Demo starten.','or':'oder'})
 GUIDES = {
  'Hardware': ('Check power, cables and visible device errors.', 'Try a known-good peripheral or port; document the result.', 'Escalate suspected hardware failure according to policy.'),
  'Software': ('Record the exact error and when it started.', 'Restart the application and check for approved updates.', 'Test with another user profile and escalate if needed.'),
@@ -55,12 +61,23 @@ def create_app(config=None):
  app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY') or os.urandom(32), DATABASE=os.environ.get('DATABASE_PATH', str(BASE / 'helpdesk.db')))
  app.config.update(OPENAI_API_KEY=os.environ.get('OPENAI_API_KEY', ''), OPENAI_MODEL=os.environ.get('OPENAI_MODEL', 'gpt-4.1-mini'), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=64*1024, RATELIMIT_STORAGE_URI=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'))
  if config: app.config.update(config)
+ app.config.setdefault('DEMO_DATABASE_DIR', str(BASE / 'instance' / 'demo'))
  csrf = CSRFProtect(app)
  limiter = Limiter(key_func=get_remote_address, app=app, default_limits=[])
  app.extensions['relay_limiter'] = limiter
+ def demo_path(token):
+  if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{48}', token): abort(403)
+  return Path(app.config['DEMO_DATABASE_DIR']) / (token + '.db')
  def db():
   if 'db' not in g:
-   g.db = sqlite3.connect(app.config['DATABASE']); g.db.row_factory = sqlite3.Row
+   if has_request_context() and session.get('demo_id'):
+    path = demo_path(session['demo_id'])
+    if not path.is_file(): abort(410, description=tr('Demo workspace expired. Please start a new demo.'))
+    os.utime(path, None)
+    g.db = sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)
+   else:
+    g.db = sqlite3.connect(app.config['DATABASE'])
+   g.db.row_factory = sqlite3.Row
   return g.db
  @app.teardown_appcontext
  def close_db(error):
@@ -74,7 +91,14 @@ def create_app(config=None):
   db().commit()
  @app.before_request
  def require_login():
-  if request.endpoint not in ('login', 'language', 'static') and not session.get('user_id'):
+  # Invalidate previously issued sessions for the local demo login after password rotation.
+  if session.get('user_id') and not session.get('demo_id'):
+   with sqlite3.connect(app.config['DATABASE']) as auth_db:
+    account=auth_db.execute('SELECT username, password_hash FROM users WHERE id=?', (session['user_id'],)).fetchone()
+   if account and account[0] == 'demo':
+    stamp=hashlib.sha256(account[1].encode()).hexdigest()
+    if not hmac.compare_digest(session.get('auth_stamp', ''), stamp): session.clear()
+  if request.endpoint not in ('login', 'start_demo', 'language', 'static') and not (session.get('user_id') or session.get('demo_id')):
    if request.endpoint == 'ai_analyze': return {'error': tr('Please sign in again.')}, 401
    return redirect(url_for('login'))
  @app.route('/login', methods=['GET', 'POST'])
@@ -82,14 +106,40 @@ def create_app(config=None):
  def login():
   if request.method == 'POST':
    username = request.form.get('username', '').strip()
-   user = db().execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+   with sqlite3.connect(app.config['DATABASE']) as auth_db:
+    auth_db.row_factory = sqlite3.Row
+    user = auth_db.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
    if user and check_password_hash(user['password_hash'], request.form.get('password','')):
-    lang=session.get('lang', 'en'); session.clear(); session['lang']=lang; session['user_id']=user['id']; session['username']=user['username']
+    lang=session.get('lang', 'en'); session.clear(); session['lang']=lang; session['user_id']=user['id']; session['username']=user['username']; session['auth_stamp']=hashlib.sha256(user['password_hash'].encode()).hexdigest()
     return redirect(url_for('dashboard'))
    flash(tr('Invalid username or password.'), 'error')
   return render_template('login.html')
+ @app.post('/demo')
+ @limiter.limit('10 per minute')
+ def start_demo():
+  directory=Path(app.config['DEMO_DATABASE_DIR'])
+  directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+  # Expire inactive demo databases after 24 hours; authenticated data is elsewhere.
+  for old in directory.glob('*.db'):
+   try:
+    if re.fullmatch(r'[0-9a-f]{48}\.db', old.name) and old.stat().st_mtime < time.time()-86400: old.unlink(missing_ok=True)
+   except FileNotFoundError: pass
+  token=secrets.token_hex(24); path=demo_path(token)
+  fd=os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600); os.close(fd)
+  try:
+   with sqlite3.connect(path) as demo_db:
+    demo_db.execute('CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, requester TEXT NOT NULL, category TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ai_summary TEXT NOT NULL DEFAULT \"\", ai_steps TEXT NOT NULL DEFAULT \"\", ai_response TEXT NOT NULL DEFAULT \"\")')
+    now=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    demo_db.executemany('INSERT INTO tickets (title,requester,category,priority,status,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', [row+(now,now) for row in DEMO])
+  except Exception:
+   path.unlink(missing_ok=True)
+   raise
+  lang=session.get('lang','en'); session.clear(); session['lang']=lang; session['demo_id']=token
+  return redirect(url_for('dashboard'))
  @app.post('/logout')
  def logout():
+  token=session.get('demo_id')
+  if token: demo_path(token).unlink(missing_ok=True)
   lang=session.get('lang','en'); session.clear(); session['lang']=lang
   return redirect(url_for('login'))
  @app.cli.command('create-user')
@@ -105,6 +155,15 @@ def create_app(config=None):
   except sqlite3.IntegrityError: raise click.ClickException('Username already exists.')
   click.echo('User created.')
 
+ @app.cli.command('reset-password')
+ @click.option('--username', prompt=True)
+ @click.password_option(confirmation_prompt=True)
+ def reset_password(username, password):
+  if len(password)<12: raise click.ClickException('Password must be at least 12 characters.')
+  result=db().execute('UPDATE users SET password_hash=? WHERE username=?', (generate_password_hash(password), username.strip()))
+  if result.rowcount != 1: raise click.ClickException('User not found.')
+  db().commit(); click.echo('Password updated.')
+
  @app.context_processor
  def globals_():
   lang = session.get('lang', 'en')
@@ -113,7 +172,7 @@ def create_app(config=None):
  def language(lang):
   if lang not in ('en','de'): abort(404)
   session['lang'] = lang
-  return redirect(url_for('dashboard' if session.get('user_id') else 'login'))
+  return redirect(url_for('dashboard' if session.get('user_id') or session.get('demo_id') else 'login'))
  def tr(s): return DE.get(s,s) if session.get('lang')=='de' else s
  @app.get('/')
  def dashboard():
@@ -160,6 +219,13 @@ def create_app(config=None):
  @limiter.limit('5 per minute')
  def ai_analyze(id):
   ticket=get_ticket(id)
+  if session.get('demo_id'):
+   german=session.get('lang')=='de'
+   guide=(GUIDES_DE if german else GUIDES).get(ticket['category'], GUIDES['Other'])
+   return {'suggestion': {'category': ticket['category'], 'priority': ticket['priority'],
+      'summary': ('Simulierte Zusammenfassung: ' if german else 'Simulated summary: ') + ticket['title'],
+      'steps': list(guide),
+      'customer_response': ('Vielen Dank für Ihre Anfrage. Wir prüfen das Problem und melden uns mit den nächsten Schritten.' if german else 'Thank you for reporting this issue. We will investigate and follow up with the next steps.')}, 'simulated': True}
   if not app.config['OPENAI_API_KEY'] or not app.config['OPENAI_MODEL']:
    return {'error': tr('AI is not configured. The local guide remains available.')}, 503
   try:

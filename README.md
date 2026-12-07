@@ -11,6 +11,7 @@
 - View dashboard counts, interactive Chart.js status and category charts, and recently updated tickets.
 - Switch between English and German, light and dark themes, and expanded or collapsed navigation; use the responsive interface on desktop or mobile.
 - Explore 15 fictional demo tickets across common IT support scenarios.
+- Try a passwordless isolated demo with fictional tickets and simulated AI; each browser session receives its own temporary database and never calls OpenAI.
 - Sign in with a locally created account; passwords are stored as hashes, and state-changing forms have CSRF protection.
 - Request AI-generated ticket analysis, review and edit numbered troubleshooting steps, and apply the results explicitly. A local troubleshooting guide remains available without AI.
 
@@ -65,7 +66,9 @@ flask --app app create-user
 flask --app app run
 ```
 
-Create a username and password when prompted (minimum 12 characters). There are no default credentials. Visit <http://127.0.0.1:5000> and sign in. The SQLite database is created on first run. Seed adds 15 tickets only if the database is empty; it will not overwrite existing tickets. Set `DATABASE_PATH` to choose another database location. Existing V1.0 databases receive an additive migration at startup; back up the database before upgrading.
+You can also select **Try Demo** on the sign-in page to explore without an account or API key. Demo changes are isolated per session, demo AI is simulated, and signing out deletes its database. Inactive demo databases are cleaned up after 24 hours when another demo starts; demo state and step-completion checkboxes are not permanent.
+
+Create a username and password when prompted (minimum 12 characters). To set a new password later, run `flask --app app reset-password --username YOUR_USERNAME`; the password is requested without echo. There are no default credentials. Visit <http://127.0.0.1:5000> and sign in. The SQLite database is created on first run. Seed adds 15 tickets only if the database is empty; it will not overwrite existing tickets. Set `DATABASE_PATH` to choose another database location. Existing V1.0 databases receive an additive migration at startup; back up the database before upgrading.
 
 ## OpenAI integration
 
@@ -84,7 +87,7 @@ The SDK uses a 25-second timeout and no automatic retries. If the key is missing
 pytest -q
 ```
 
-The suite contains **12 automated tests** and uses temporary databases and a mocked OpenAI SDK; no API key or network request is required. Coverage includes CRUD, filtering, dashboard, language selection, authentication, CSRF, rate limiting, AI review and saving, and failure handling.
+The suite contains **16 automated tests** and uses temporary databases and a mocked OpenAI SDK; no API key or network request is required. Coverage includes CRUD, filtering, dashboard, language selection, authentication, CSRF, rate limiting, AI review and saving, and failure handling.
 
 ## Security and deployment limitations
 
