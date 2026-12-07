@@ -9,10 +9,11 @@ import fcntl
 from contextlib import contextmanager
 from datetime import timedelta
 from dotenv import load_dotenv
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFProtect, CSRFError
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 from ai_service import analyze_ticket
 import sqlite3
 from datetime import datetime
@@ -27,7 +28,7 @@ STATUSES = ['Open', 'In Progress', 'Resolved']
 DE = {'Dashboard':'Übersicht','Tickets':'Tickets','New ticket':'Neues Ticket','Search tickets':'Tickets suchen','All statuses':'Alle Status','All priorities':'Alle Prioritäten','All categories':'Alle Kategorien','Search':'Suchen','Reset':'Zurücksetzen','Total tickets':'Alle Tickets','Open':'Offen','In Progress':'In Bearbeitung','Resolved':'Gelöst','Ticket overview':'Ticketübersicht','Manage and track support requests':'Supportanfragen verwalten und nachverfolgen','Title':'Titel','Requester':'Anfragende Person','Category':'Kategorie','Priority':'Priorität','Status':'Status','Created':'Erstellt','Actions':'Aktionen','Edit':'Bearbeiten','Delete':'Löschen','No tickets found':'Keine Tickets gefunden','Try changing your search or filters.':'Suchbegriff oder Filter anpassen.','Description':'Beschreibung','Save ticket':'Ticket speichern','Cancel':'Abbrechen','Edit ticket':'Ticket bearbeiten','Create ticket':'Ticket erstellen','Ticket details':'Ticketdetails','Back to tickets':'Zurück zu Tickets','Troubleshooting guide':'Anleitung zur Fehlerbehebung','Suggested first steps based on category. Verify each step before making changes.':'Erste Schritte anhand der Kategorie. Jeden Schritt vor Änderungen prüfen.','Delete this ticket?':'Dieses Ticket löschen?','Low':'Niedrig','Medium':'Mittel','High':'Hoch','Critical':'Kritisch','Network':'Netzwerk','Access':'Zugriff','Email':'E-Mail','Other':'Sonstiges','Support workspace':'Support-Arbeitsbereich','Service desk':'Service Desk','All systems, one clear view.':'Alle Anfragen im Blick.','Track requests from first report to resolution.':'Anfragen von der Meldung bis zur Lösung verfolgen.','Recent tickets':'Neueste Tickets','View all tickets':'Alle Tickets anzeigen','Needs attention':'Handlungsbedarf','Active work':'In Bearbeitung','Completed':'Abgeschlossen','Overview':'Übersicht','Updated':'Aktualisiert','Required fields are marked with *':'Pflichtfelder sind mit * markiert','Ticket created successfully.':'Ticket wurde erstellt.','Ticket updated successfully.':'Ticket wurde aktualisiert.','Ticket deleted.':'Ticket wurde gelöscht.','Please complete all fields and choose valid options.':'Bitte alle Felder ausfüllen und gültige Optionen wählen.','Results':'Ergebnisse','Clear filters':'Filter löschen'}
 DE.update({'Sign in':'Anmelden','Sign out':'Abmelden','Username':'Benutzername','Password':'Passwort','Invalid username or password.':'Ungültiger Benutzername oder ungültiges Passwort.','Please sign in again.':'Bitte erneut anmelden.','AI Support Assistant':'KI-Supportassistent','Analyze ticket':'Ticket analysieren','Analyzing…':'Analyse läuft…','Review and edit suggestions before applying them.':'Vorschläge vor dem Übernehmen prüfen und bearbeiten.','Fictional data only. The title and description are sent to OpenAI.':'Nur fiktive Daten verwenden. Titel und Beschreibung werden an OpenAI gesendet.','Summary':'Zusammenfassung','Troubleshooting steps':'Schritte zur Fehlerbehebung','Customer response':'Kundenantwort','Apply reviewed suggestions':'Geprüfte Vorschläge übernehmen','Reviewed suggestions saved.':'Geprüfte Vorschläge wurden gespeichert.','Saved assistance':'Gespeicherte Unterstützung','AI is not configured. The local guide remains available.':'KI ist nicht konfiguriert. Die lokale Anleitung bleibt verfügbar.','AI assistance is unavailable. Please try again; the local guide remains available.':'KI-Unterstützung ist nicht verfügbar. Bitte erneut versuchen; die lokale Anleitung bleibt verfügbar.','Too many requests. Please wait and try again.':'Zu viele Anfragen. Bitte warten und erneut versuchen.'})
 DE.update({'Workspace':'Arbeitsbereich','Service overview':'Serviceübersicht','A clear view of your support queue.':'Alle Supportanfragen im Blick.','Ticket distribution':'Ticketverteilung','By status':'Nach Status','By category':'Nach Kategorie','Recent activity':'Letzte Aktivitäten','Latest updated tickets':'Zuletzt aktualisierte Tickets','Last updated':'Zuletzt aktualisiert','All tickets':'Alle Tickets','No activity yet':'Noch keine Aktivitäten','Theme':'Darstellung','Collapse sidebar':'Seitenleiste einklappen','Expand sidebar':'Seitenleiste ausklappen','AI Copilot':'KI-Copilot','Your support sidekick':'Ihre Unterstützung im Support','Review before applying':'Vor dem Übernehmen prüfen','Add step':'Schritt hinzufügen','Remove step':'Schritt entfernen','Mark step complete':'Schritt als erledigt markieren','Edit step':'Schritt bearbeiten','Suggested category':'Empfohlene Kategorie','Suggested priority':'Empfohlene Priorität','Ticket information':'Ticketinformationen','Local guide':'Lokale Anleitung','AI-generated suggestions can be inaccurate. Review before applying.':'KI-Vorschläge können ungenau sein. Vor dem Übernehmen prüfen.','No ticket data yet':'Noch keine Ticketdaten','Toggle navigation':'Navigation umschalten','Analysis in progress':'Analyse läuft','Status distribution':'Statusverteilung','Category distribution':'Kategorieverteilung'})
-DE.update({'Try Demo':'Demo ausprobieren','Demo Mode':'Demo-Modus','Simulated AI · fictional data':'Simulierte KI · fiktive Daten','Explore with fictional tickets and simulated AI. No password required.':'Fiktive Tickets und simulierte KI ausprobieren. Kein Passwort erforderlich.','Demo mode: simulated responses only. No data is sent to OpenAI.':'Demo-Modus: nur simulierte Antworten. Es werden keine Daten an OpenAI gesendet.','Demo workspace expired. Please start a new demo.':'Demo-Arbeitsbereich abgelaufen. Bitte eine neue Demo starten.','or':'oder'})
+DE.update({'Try Demo':'Demo ausprobieren','Demo Mode':'Demo-Modus','Simulated AI · fictional data':'Simulierte KI · fiktive Daten','Explore with fictional tickets and simulated AI. No password required.':'Fiktive Tickets und simulierte KI ausprobieren. Kein Passwort erforderlich.','Demo mode: simulated responses only. No data is sent to OpenAI.':'Demo-Modus: nur simulierte Antworten. Es werden keine Daten an OpenAI gesendet.','Demo workspace expired. Please start a new demo.':'Demo-Arbeitsbereich abgelaufen. Bitte eine neue Demo starten.','or':'oder','Session expired':'Sitzung abgelaufen','Return to sign in':'Zurück zur Anmeldung','Your session or form expired. Reload the page and try again.':'Ihre Sitzung oder das Formular ist abgelaufen. Bitte die Seite neu laden und erneut versuchen.'})
 GUIDES = {
  'Hardware': ('Check power, cables and visible device errors.', 'Try a known-good peripheral or port; document the result.', 'Escalate suspected hardware failure according to policy.'),
  'Software': ('Record the exact error and when it started.', 'Restart the application and check for approved updates.', 'Test with another user profile and escalate if needed.'),
@@ -67,10 +68,26 @@ def create_app(config=None):
  if app.config['PUBLIC_DEMO_ONLY']:
   if not app.config.get('SECRET_KEY') or (not os.environ.get('SECRET_KEY') and not (config or {}).get('SECRET_KEY')): raise RuntimeError('PUBLIC_DEMO_ONLY requires a persistent SECRET_KEY')
   app.config.update(DEBUG=False, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', PERMANENT_SESSION_LIFETIME=timedelta(seconds=app.config['DEMO_TTL_SECONDS']), OPENAI_API_KEY='')
+ # Only trust the HTTPS scheme from Render's ingress; never trust forwarded client IP/host here.
+ if os.environ.get('RENDER', '').lower() == 'true' or app.config.get('TRUST_RENDER_PROXY', False):
+  app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=0, x_port=0, x_prefix=0)
  app.config.setdefault('DEMO_DATABASE_DIR', str(BASE / 'instance' / 'demo'))
  csrf = CSRFProtect(app)
  limiter = Limiter(key_func=get_remote_address, app=app, default_limits=['120 per minute'] if app.config['PUBLIC_DEMO_ONLY'] else [], default_limits_exempt_when=lambda: request.endpoint in ('health', 'static'))
  app.extensions['relay_limiter'] = limiter
+ @app.after_request
+ def prevent_sensitive_caching(response):
+  if request.endpoint != 'static':
+   response.headers['Cache-Control'] = 'no-store, private, max-age=0'
+   response.headers['Pragma'] = 'no-cache'
+   response.vary.add('Cookie')
+  return response
+ @app.errorhandler(CSRFError)
+ def handle_csrf_error(error):
+  message = ('Your session or form expired. Reload the page and try again.' if session.get('lang') != 'de' else 'Ihre Sitzung oder das Formular ist abgelaufen. Bitte die Seite neu laden und erneut versuchen.')
+  if request.endpoint == 'ai_analyze' or request.is_json or request.accept_mimetypes.best == 'application/json':
+   return {'error': message, 'code': 'csrf_error'}, 400
+  return render_template('csrf_error.html', csrf_message=message), 400
  def demo_path(token):
   if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{48}', token): abort(403)
   return Path(app.config['DEMO_DATABASE_DIR']) / (token + '.db')
@@ -153,6 +170,10 @@ def create_app(config=None):
  def start_demo():
   with demo_lock() as directory:
    cleanup_demos(directory)
+   current = session.get('demo_id')
+   if current and demo_path(current).is_file():
+    os.utime(demo_path(current), None)
+    return redirect(url_for('dashboard'))
    if sum(1 for path in directory.glob('*.db') if re.fullmatch(r'[0-9a-f]{48}\.db', path.name)) >= app.config['DEMO_MAX_SESSIONS']:
     abort(503, description='Demo capacity reached. Please try again later.')
    token=secrets.token_hex(24); path=demo_path(token)
@@ -166,13 +187,22 @@ def create_app(config=None):
    except Exception:
     path.unlink(missing_ok=True)
     raise
-  lang=session.get('lang','en'); session.clear(); session['lang']=lang; session['demo_id']=token; session.permanent=True
+  lang=session.get('lang','en')
+  # Keep the anonymous CSRF secret across demo transitions so other tabs remain valid.
+  # Authenticated users get a fresh session when moving to the public demo.
+  csrf_value = session.get('csrf_token') if not session.get('user_id') else None
+  session.clear(); session['lang']=lang
+  if csrf_value: session['csrf_token']=csrf_value
+  session['demo_id']=token; session.permanent=True
   return redirect(url_for('dashboard'))
  @app.post('/logout')
  def logout():
   token=session.get('demo_id')
   if token: demo_path(token).unlink(missing_ok=True)
-  lang=session.get('lang','en'); session.clear(); session['lang']=lang
+  lang=session.get('lang','en')
+  csrf_value=session.get('csrf_token') if token and not session.get('user_id') else None
+  session.clear(); session['lang']=lang
+  if csrf_value: session['csrf_token']=csrf_value
   return redirect(url_for('login'))
  @app.cli.command('create-user')
  @click.option('--username', prompt=True)
