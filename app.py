@@ -5,6 +5,9 @@ import time
 import click
 import hashlib
 import hmac
+import fcntl
+from contextlib import contextmanager
+from datetime import timedelta
 from dotenv import load_dotenv
 from flask_wtf.csrf import CSRFProtect
 from flask_limiter import Limiter
@@ -59,38 +62,63 @@ DEMO = [
 def create_app(config=None):
  app = Flask(__name__)
  app.config.update(SECRET_KEY=os.environ.get('SECRET_KEY') or os.urandom(32), DATABASE=os.environ.get('DATABASE_PATH', str(BASE / 'helpdesk.db')))
- app.config.update(OPENAI_API_KEY=os.environ.get('OPENAI_API_KEY', ''), OPENAI_MODEL=os.environ.get('OPENAI_MODEL', 'gpt-4.1-mini'), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=64*1024, RATELIMIT_STORAGE_URI=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'))
+ app.config.update(OPENAI_API_KEY=os.environ.get('OPENAI_API_KEY', ''), OPENAI_MODEL=os.environ.get('OPENAI_MODEL', 'gpt-4.1-mini'), SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', MAX_CONTENT_LENGTH=64*1024, RATELIMIT_STORAGE_URI=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'), PUBLIC_DEMO_ONLY=os.environ.get('PUBLIC_DEMO_ONLY', '').lower() in ('1','true','yes') or os.environ.get('RENDER', '').lower() == 'true', DEMO_TTL_SECONDS=1800, DEMO_MAX_SESSIONS=100, DEMO_MAX_TICKETS=30)
  if config: app.config.update(config)
+ if app.config['PUBLIC_DEMO_ONLY']:
+  if not app.config.get('SECRET_KEY') or (not os.environ.get('SECRET_KEY') and not (config or {}).get('SECRET_KEY')): raise RuntimeError('PUBLIC_DEMO_ONLY requires a persistent SECRET_KEY')
+  app.config.update(DEBUG=False, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', PERMANENT_SESSION_LIFETIME=timedelta(seconds=app.config['DEMO_TTL_SECONDS']), OPENAI_API_KEY='')
  app.config.setdefault('DEMO_DATABASE_DIR', str(BASE / 'instance' / 'demo'))
  csrf = CSRFProtect(app)
- limiter = Limiter(key_func=get_remote_address, app=app, default_limits=[])
+ limiter = Limiter(key_func=get_remote_address, app=app, default_limits=['120 per minute'] if app.config['PUBLIC_DEMO_ONLY'] else [], default_limits_exempt_when=lambda: request.endpoint in ('health', 'static'))
  app.extensions['relay_limiter'] = limiter
  def demo_path(token):
   if not isinstance(token, str) or not re.fullmatch(r'[0-9a-f]{48}', token): abort(403)
   return Path(app.config['DEMO_DATABASE_DIR']) / (token + '.db')
+ @contextmanager
+ def demo_lock():
+  directory=Path(app.config['DEMO_DATABASE_DIR'])
+  directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+  with open(directory / '.lock', 'a') as lock:
+   fcntl.flock(lock, fcntl.LOCK_EX)
+   try: yield directory
+   finally: fcntl.flock(lock, fcntl.LOCK_UN)
+ def cleanup_demos(directory):
+  now=time.time()
+  for old in directory.glob('*.db'):
+   try:
+    if re.fullmatch(r'[0-9a-f]{48}\.db', old.name) and old.stat().st_mtime < now-app.config['DEMO_TTL_SECONDS']:
+     old.unlink(missing_ok=True)
+   except FileNotFoundError: pass
  def db():
   if 'db' not in g:
    if has_request_context() and session.get('demo_id'):
     path = demo_path(session['demo_id'])
-    if not path.is_file(): abort(410, description=tr('Demo workspace expired. Please start a new demo.'))
-    os.utime(path, None)
+    with demo_lock() as directory:
+     cleanup_demos(directory)
+     if not path.is_file(): abort(410, description=tr('Demo workspace expired. Please start a new demo.'))
+     os.utime(path, None)
     g.db = sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True)
    else:
+    if has_request_context() and app.config['PUBLIC_DEMO_ONLY']: abort(403)
     g.db = sqlite3.connect(app.config['DATABASE'])
+   if has_request_context() and session.get('demo_id'): g.db.execute('PRAGMA max_page_count=256')
    g.db.row_factory = sqlite3.Row
   return g.db
  @app.teardown_appcontext
  def close_db(error):
   if 'db' in g: g.db.close()
- with app.app_context():
-  db().execute('CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, requester TEXT NOT NULL, category TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)'); db().commit()
-  db().execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL)')
-  columns = {row['name'] for row in db().execute('PRAGMA table_info(tickets)')}
-  for column in ('ai_summary', 'ai_steps', 'ai_response'):
-   if column not in columns: db().execute('ALTER TABLE tickets ADD COLUMN ' + column + " TEXT NOT NULL DEFAULT ''")
-  db().commit()
+ if not app.config['PUBLIC_DEMO_ONLY']:
+  with app.app_context():
+   db().execute('CREATE TABLE IF NOT EXISTS tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, requester TEXT NOT NULL, category TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)'); db().commit()
+   db().execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL)')
+   columns = {row['name'] for row in db().execute('PRAGMA table_info(tickets)')}
+   for column in ('ai_summary', 'ai_steps', 'ai_response'):
+    if column not in columns: db().execute('ALTER TABLE tickets ADD COLUMN ' + column + " TEXT NOT NULL DEFAULT ''")
+   db().commit()
  @app.before_request
  def require_login():
+  if app.config['PUBLIC_DEMO_ONLY'] and session.get('user_id'):
+   session.clear()
   # Invalidate previously issued sessions for the local demo login after password rotation.
   if session.get('user_id') and not session.get('demo_id'):
    with sqlite3.connect(app.config['DATABASE']) as auth_db:
@@ -98,12 +126,18 @@ def create_app(config=None):
    if account and account[0] == 'demo':
     stamp=hashlib.sha256(account[1].encode()).hexdigest()
     if not hmac.compare_digest(session.get('auth_stamp', ''), stamp): session.clear()
-  if request.endpoint not in ('login', 'start_demo', 'language', 'static') and not (session.get('user_id') or session.get('demo_id')):
+  if request.endpoint not in ('login', 'start_demo', 'language', 'static', 'health') and not (session.get('user_id') or session.get('demo_id')):
    if request.endpoint == 'ai_analyze': return {'error': tr('Please sign in again.')}, 401
    return redirect(url_for('login'))
+ @app.get('/health')
+ def health():
+  if app.config['PUBLIC_DEMO_ONLY']:
+   with demo_lock() as directory: cleanup_demos(directory)
+  return {'status': 'ok'}, 200
  @app.route('/login', methods=['GET', 'POST'])
  @limiter.limit('10 per minute', methods=['POST'])
  def login():
+  if request.method == 'POST' and app.config['PUBLIC_DEMO_ONLY']: abort(403)
   if request.method == 'POST':
    username = request.form.get('username', '').strip()
    with sqlite3.connect(app.config['DATABASE']) as auth_db:
@@ -115,26 +149,24 @@ def create_app(config=None):
    flash(tr('Invalid username or password.'), 'error')
   return render_template('login.html')
  @app.post('/demo')
- @limiter.limit('10 per minute')
+ @limiter.limit('3 per minute')
  def start_demo():
-  directory=Path(app.config['DEMO_DATABASE_DIR'])
-  directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-  # Expire inactive demo databases after 24 hours; authenticated data is elsewhere.
-  for old in directory.glob('*.db'):
+  with demo_lock() as directory:
+   cleanup_demos(directory)
+   if sum(1 for path in directory.glob('*.db') if re.fullmatch(r'[0-9a-f]{48}\.db', path.name)) >= app.config['DEMO_MAX_SESSIONS']:
+    abort(503, description='Demo capacity reached. Please try again later.')
+   token=secrets.token_hex(24); path=demo_path(token)
+   fd=os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600); os.close(fd)
    try:
-    if re.fullmatch(r'[0-9a-f]{48}\.db', old.name) and old.stat().st_mtime < time.time()-86400: old.unlink(missing_ok=True)
-   except FileNotFoundError: pass
-  token=secrets.token_hex(24); path=demo_path(token)
-  fd=os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600); os.close(fd)
-  try:
-   with sqlite3.connect(path) as demo_db:
-    demo_db.execute('CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, requester TEXT NOT NULL, category TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ai_summary TEXT NOT NULL DEFAULT \"\", ai_steps TEXT NOT NULL DEFAULT \"\", ai_response TEXT NOT NULL DEFAULT \"\")')
-    now=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    demo_db.executemany('INSERT INTO tickets (title,requester,category,priority,status,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', [row+(now,now) for row in DEMO])
-  except Exception:
-   path.unlink(missing_ok=True)
-   raise
-  lang=session.get('lang','en'); session.clear(); session['lang']=lang; session['demo_id']=token
+    with sqlite3.connect(path) as demo_db:
+     demo_db.execute('PRAGMA max_page_count=256')
+     demo_db.execute("CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, requester TEXT NOT NULL, category TEXT NOT NULL, priority TEXT NOT NULL, status TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, ai_summary TEXT NOT NULL DEFAULT '', ai_steps TEXT NOT NULL DEFAULT '', ai_response TEXT NOT NULL DEFAULT '')")
+     now=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+     demo_db.executemany('INSERT INTO tickets (title,requester,category,priority,status,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)', [row+(now,now) for row in DEMO])
+   except Exception:
+    path.unlink(missing_ok=True)
+    raise
+  lang=session.get('lang','en'); session.clear(); session['lang']=lang; session['demo_id']=token; session.permanent=True
   return redirect(url_for('dashboard'))
  @app.post('/logout')
  def logout():
@@ -167,7 +199,7 @@ def create_app(config=None):
  @app.context_processor
  def globals_():
   lang = session.get('lang', 'en')
-  return dict(lang=lang, t=lambda s: DE.get(s,s) if lang=='de' else s, categories=CATEGORIES, priorities=PRIORITIES, statuses=STATUSES)
+  return dict(public_demo_only=app.config['PUBLIC_DEMO_ONLY'], lang=lang, t=lambda s: DE.get(s,s) if lang=='de' else s, categories=CATEGORIES, priorities=PRIORITIES, statuses=STATUSES)
  @app.get('/language/<lang>')
  def language(lang):
   if lang not in ('en','de'): abort(404)
@@ -206,6 +238,8 @@ def create_app(config=None):
    if not all(data.values()) or data['category'] not in CATEGORIES or data['priority'] not in PRIORITIES or data['status'] not in STATUSES or len(data['title'])>150 or len(data['requester'])>100 or len(data['description'])>5000:
     flash(tr('Please complete all fields and choose valid options.'),'error')
    else:
+    if not id and session.get('demo_id') and db().execute('SELECT COUNT(*) FROM tickets').fetchone()[0] >= app.config['DEMO_MAX_TICKETS']:
+     abort(429, description='Demo ticket limit reached.')
     now=datetime.now().strftime('%Y-%m-%d %H:%M:%S'); vals=[data[k] for k in ('title','requester','category','priority','status','description')]
     if id: db().execute('UPDATE tickets SET title=?, requester=?, category=?, priority=?, status=?, description=?, updated_at=? WHERE id=?',vals+[now,id])
     else: db().execute('INSERT INTO tickets (title,requester,category,priority,status,description,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)',vals+[now,now])
@@ -219,6 +253,7 @@ def create_app(config=None):
  @limiter.limit('5 per minute')
  def ai_analyze(id):
   ticket=get_ticket(id)
+  if app.config['PUBLIC_DEMO_ONLY'] and not session.get('demo_id'): abort(403)
   if session.get('demo_id'):
    german=session.get('lang')=='de'
    guide=(GUIDES_DE if german else GUIDES).get(ticket['category'], GUIDES['Other'])
@@ -258,4 +293,4 @@ def create_app(config=None):
  return app
 
 app = create_app()
-if __name__ == '__main__': app.run(debug=os.environ.get('FLASK_DEBUG') == '1')
+if __name__ == '__main__': app.run(host='0.0.0.0' if app.config['PUBLIC_DEMO_ONLY'] else '127.0.0.1', port=int(os.environ.get('PORT', '5000')), debug=False if app.config['PUBLIC_DEMO_ONLY'] else os.environ.get('FLASK_DEBUG') == '1')
